@@ -172,6 +172,7 @@ body.menu #stage{grid-row:1/-1}
    <dt>Touch</dt><dd>tap to select, tap to order, drag to look around</dd>
   </dl></details>
  </section>
+ <p class="note">Version 2. Both players need the same version, so refresh if yours differs.</p>
 </div>
 
 <div id="end" hidden><div>
@@ -504,14 +505,14 @@ class Session{
  constructor(link,host,onStart){this.link=link;this.host=host;this.onStart=onStart;this.e=1+Math.floor(Math.random()*1e9);this.f=0;this.sure=false;this.rdy=1;this.prdy=0;this.k=0;this.pn='';this.st=null;this.m=null;this.heard=now();this.sentAt=0;this.pp=0;this.ppT=0;this.left=false}
  recv(p){
   if(!p||typeof p!=='object'||!Number.isInteger(p.e)||p.f&&p.f!==this.e||this.f&&p.e!==this.f)return;
-  this.f=p.e;if(p.f)this.sure=true;this.heard=now();if(typeof p.n==='string')this.pn=p.n.slice(0,16);if(p.bye)this.left=true;
+  if(!this.f&&!this.k)note('Connected. Starting…');this.f=p.e;if(p.f)this.sure=true;this.heard=now();if(typeof p.n==='string')this.pn=p.n.slice(0,16);if(p.bye){if(!this.k){this.f=0;this.sure=false;this.prdy=0;return}this.left=true}
   if(Number.isInteger(p.rdy))this.prdy=p.rdy;
   if(p.p!==this.pp){this.pp=p.p;this.ppT=now();if(this.m&&Number.isFinite(p.q)&&p.q>0&&Number.isFinite(p.r)){const r=now()-p.q-p.r;if(r>=0&&r<5000)this.m.rtt+=(r-this.m.rtt)*(r>this.m.rtt?.25:.06)}}
   if(!this.host&&Array.isArray(p.st)&&p.st[0]===this.k+1&&this.rdy>=p.st[0]&&Number.isInteger(p.st[1]))this.begin(p.st[1]);
   if(this.m&&p.k===this.k)this.m.recv(p)}
  begin(seed){this.k++;this.st=[this.k,seed];this.m=this.onStart(seed,this)}
  pump(){
-  this.link.poll?.(p=>this.recv(p));
+  this.link.poll?.(p=>this.recv(p));if(this.host&&!this.f&&this===Code.ses)return;
   if(this.host&&this.sure&&this.rdy>this.k&&this.prdy>this.k)this.begin(Math.floor(Math.random()*2147483647));
   const t=now(),m=this.m;if(m&&m.dirty&&t-this.sentAt>30||t-this.sentAt>(m&&!m.sim.over?160:400))this.send()}
  send(bye){const t=now(),p={e:this.e,f:this.f,n:myName(),rdy:this.rdy,k:this.k,p:Math.round(t*10)/10,q:this.pp,r:Math.round((t-this.ppT)*10)/10};if(this.host&&this.st)p.st=this.st;if(bye)p.bye=1;if(this.m){this.m.pack(p);this.m.dirty=false}this.sentAt=t;this.link.send(p)}
@@ -538,27 +539,61 @@ const Room={api:null,l:null,state:'load',want:false,to:null,since:0,ses:null,
   linkUp(this.ses=new Session(this.l={send(p){if(R.l===this)R.say({g:p})},close(){if(R.l!==this)return;R.ses=R.l=null;R.to=null;R.say({want:false,to:null,g:null})},
    poll(fn){const q=R.api.peers().find(p=>p.peer===peer);this.gone=!q||q.presence.to!==R.me();const g=q&&q.presence.g;if(g&&g!==seen&&!this.gone){seen=g;fn(g)}}},host,launch))}
 };
-/* Route 2: a direct browser-to-browser link, matched up by room code. */
-const Code={peer:null,code:'',ses:null,
+/* Route 2: room codes. Two paths are tried at once and either one is enough:
+   a direct browser-to-browser link, and a public message relay (MQTT over a
+   secure websocket) for networks that keep computers from seeing each other.
+   Packets repeat whatever is unconfirmed, so it doesn't matter if they arrive
+   twice, late, or on different paths. */
+const RELAYS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt'];
+class Relay{
+ constructor(url,topic,onData,onUp){this.url=url;this.topic=topic;this.onData=onData;this.onUp=onUp;this.up=false;this.dead=false;this.wait=700;this.at=-1e9;this.wins=0;this.open()}
+ str(s){const b=new TextEncoder().encode(s);return[b.length>>8,b.length&255,...b]}
+ put(head,body){const w=this.w;if(!w||w.readyState!==1)return;const l=[];let n=body.length;do{let b=n%128;n=Math.floor(n/128);if(n)b|=128;l.push(b)}while(n);const a=new Uint8Array(1+l.length+body.length);a[0]=head;a.set(l,1);a.set(body,1+l.length);w.send(a)}
+ open(){if(this.dead)return;let w;try{w=this.w=new WebSocket(this.url,'mqtt')}catch{return}w.binaryType='arraybuffer';let buf=new Uint8Array(0);
+  const slow=setTimeout(()=>{if(!this.up)w.close()},12000);let ping=0;
+  w.onopen=()=>this.put(16,[...this.str('MQTT'),4,2,0,60,...this.str('dustup'+Math.random().toString(36).slice(2,14))]);
+  w.onmessage=e=>{if(this.w!==w)return;const d=new Uint8Array(e.data),j=new Uint8Array(buf.length+d.length);j.set(buf);j.set(d,buf.length);buf=j;
+   for(;;){let n=0,m=1,i=1,b;do{if(i>=buf.length||i>4)return;b=buf[i++];n+=(b&127)*m;m*=128}while(b&128);if(buf.length<i+n){if(n>65536)w.close();return}
+    const k=buf[0]>>4,p=buf.slice(i,i+n);buf=buf.slice(i+n);
+    if(k===2){if(p[1]===0)this.put(130,[0,1,...this.str(this.topic),0]);else w.close()}
+    else if(k===9){clearTimeout(slow);this.up=true;this.wait=700;ping=setInterval(()=>this.put(192,[]),25000);this.onUp()}
+    else if(k===3){let o;try{o=JSON.parse(new TextDecoder().decode(p.subarray(2+(p[0]<<8|p[1]))))}catch{continue}this.onData(o,this)}}};
+  w.onclose=()=>{clearTimeout(slow);clearInterval(ping);if(this.w!==w)return;this.up=false;if(!this.dead){this.wait=Math.min(15000,this.wait*2);setTimeout(()=>this.open(),this.wait)}}}
+ send(topic,s){if(this.up)this.put(48,[...this.str(topic),...new TextEncoder().encode(s)])}
+ stop(){this.dead=true;this.up=false;try{this.w&&this.w.close()}catch{}}
+}
+const Code={peer:null,code:'',ses:null,relays:[],run:0,
  lib(){return window.Peer?Promise.resolve():new Promise((ok,no)=>{const e=document.createElement('script');e.src='https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';e.integrity='sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR';e.crossOrigin='anonymous';e.onload=ok;e.onerror=()=>no(Error('lib'));document.head.append(e)})},
- drop(){const p=this.peer;this.peer=null;this.code='';if(p)try{p.destroy()}catch{}},
- link(host){const P=this.peer;let q=[],conn=null;const l={gone:false,send(p){if(conn&&conn.open)conn.send(p)},poll(fn){const a=q;q=[];a.forEach(fn)},close(){if(Code.peer===P){Code.ses=null;Code.drop()}else try{P.destroy()}catch{}},use(c){if(conn&&conn!==c)try{conn.close()}catch{}conn=c;l.gone=false;c.on('data',d=>q.push(d));c.on('close',()=>{if(conn===c){l.gone=true;l.lost?.()}})}};
-  this.ses=new Session(l,host,launch);return l},
- async host(){this.ses=null;this.drop();note('Setting up the room…');try{await this.lib()}catch{note('Could not load the connection library. Check that this computer is online.');return}
-  const A='ABCDEFGHJKMNPQRSTUVWXYZ23456789';let c='';const v=crypto.getRandomValues(new Uint8Array(5));for(const x of v)c+=A[x%A.length];
-  const P=this.peer=new Peer('dustup-rts-'+c,{debug:0});let l=null;
-  P.on('open',()=>{if(this.peer!==P)return;this.code=c;$('code').textContent=c;$('pick').hidden=true;$('hosting').hidden=false;note('Waiting for them to join. Keep this page open.')});
-  P.on('connection',k=>k.on('open',()=>{if(this.peer!==P||l&&k.metadata?.e!==this.ses?.f){k.close();return}if(!l){l=this.link(true);l.use(k);linkUp(this.ses)}else l.use(k)}));
-  P.on('disconnected',()=>{if(this.peer===P)setTimeout(()=>{try{if(this.peer===P&&!P.destroyed)P.reconnect()}catch{}},1500)});
-  P.on('error',e=>{if(this.peer!==P||this.ses)return;if(e.type==='unavailable-id'){this.drop();this.host();return}this.fail(e)})},
- async join(raw){const c=raw.toUpperCase().replace(/[^A-Z0-9]/g,'');if(c.length!==5){note('Room codes have 5 letters or numbers.');return}
-  this.ses=null;note('Looking for that game…');try{await this.lib()}catch{note('Could not load the connection library. Check that this computer is online.');return}
-  this.drop();const P=this.peer=new Peer({debug:0});let l=null,timer=0;
-  const dial=()=>{if(this.peer!==P||P.destroyed)return;const k=P.connect('dustup-rts-'+c,{reliable:true,serialization:'json',metadata:{e:this.ses?.e||0}});
-   k.on('open',()=>{clearTimeout(timer);if(!l){l=this.link(false);l.lost=()=>setTimeout(()=>{if(this.ses&&l.gone&&!this.ses.left)dial()},1500);l.use(k);linkUp(this.ses)}else l.use(k)})};
-  P.on('open',()=>{dial();timer=setTimeout(()=>{if(!l&&this.peer===P){this.drop();note('Found the game, but the two computers could not connect directly. A company firewall or VPN is the usual reason. Try both being off the VPN, or a phone hotspot.')}},20000)});
-  P.on('error',e=>{if(this.peer!==P||this.ses)return;clearTimeout(timer);this.fail(e)})},
- fail(e){this.drop();$('pick').hidden=false;$('hosting').hidden=true;note(e.type==='peer-unavailable'?'No game with that code. Check it with your coworker, and that their page is still open.':'Could not reach the matchmaking server. This network may be blocking it.')}
+ drop(){this.run++;const p=this.peer;this.peer=null;this.code='';for(const r of this.relays)r.stop();this.relays=[];if(p)try{p.destroy()}catch{}},
+ open(c,host){
+  this.drop();const run=this.run,base='dustup-rts/1/'+c,to=base+(host?'/g':'/h');this.code=c;
+  let q=[],dc=null,dAt=-1e9,first=0,seen=null,lastR=null;
+  const R=this.relays=RELAYS.map(u=>new Relay(u,base+(host?'/h':'/g'),(d,r)=>{r.at=now();first=first||now();lastR=r;if(d&&d.p!==seen){seen=d.p;r.wins++}q.push(d)},()=>l.ready?.()));
+  const l={nope:false,get gone(){return!(dc&&dc.open)&&!R.some(r=>r.up)},get via(){return dc&&dc.open&&now()-dAt<2500?'':' via relay'},
+   send(p){const t=now(),live=dc&&dc.open;if(live)dc.send(p);if(live&&t-dAt<2000&&!p.bye)return;
+    let out=R;const hot=R.filter(r=>r.up&&t-r.at<2500);if(!p.bye&&hot.length&&t-first>3000)out=[host?hot.reduce((a,b)=>b.wins>a.wins?b:a):hot.includes(lastR)?lastR:hot[0]];
+    const s=JSON.stringify(p);for(const r of out)r.send(to,s)},
+   poll(fn){const a=q;q=[];a.forEach(fn)},
+   close(){if(Code.run===run)Code.drop()},
+   use(k){const old=dc;dc=k;if(old&&old!==k)try{old.close()}catch{}k.on('data',d=>{if(dc===k)dAt=now();q.push(d)});k.on('close',()=>{if(dc===k){dc=null;l.lost?.()}})}};
+  this.ses=new Session(l,host,launch);linkUp(this.ses);return l},
+ async direct(l,host,c){const run=this.run,ses=this.ses;try{await this.lib()}catch{return}if(this.run!==run)return;
+  const P=this.peer=new Peer(host?'dustup-rts-'+c:undefined,{debug:0,config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'}]}}),on=()=>this.run===run&&!P.destroyed;
+  P.on('disconnected',()=>setTimeout(()=>{try{if(on())P.reconnect()}catch{}},2000));
+  if(host){P.on('open',()=>{if(on())l.ready()});P.on('connection',k=>k.on('open',()=>{if(!on()||ses.f&&k.metadata?.e!==ses.f){k.close();return}l.use(k)}));P.on('error',e=>{if(on()&&e.type==='unavailable-id'&&!ses.f)this.host()});return}
+  const dial=()=>{if(!on()||ses.left)return;const k=P.connect('dustup-rts-'+c,{reliable:true,serialization:'json',metadata:{e:ses.e}});if(k)k.on('open',()=>{if(on())l.use(k)})};
+  l.lost=()=>setTimeout(dial,1500);let once=false;P.on('open',()=>{if(!once){once=true;dial()}});P.on('error',e=>{if(e.type==='peer-unavailable')l.nope=true})},
+ host(){leaveNet();const A='ABCDEFGHJKMNPQRSTUVWXYZ23456789';let c='';for(const x of crypto.getRandomValues(new Uint8Array(5)))c+=A[x%A.length];
+  const l=this.open(c,true),run=this.run,ses=this.ses;let up=false;$('code').textContent=c;$('pick').hidden=true;$('hosting').hidden=false;note('Setting up the room…');
+  l.ready=()=>{if(!up&&this.run===run&&!ses.f){up=true;note('Waiting for them to join. Keep this page open.')}};
+  setTimeout(()=>{if(!up&&this.run===run&&!ses.f)this.fail('Could not set up a room. This network may be blocking it, so try a phone hotspot.')},25000);
+  this.direct(l,true,c)},
+ join(raw){const c=raw.toUpperCase().replace(/[^A-Z0-9]/g,'');if(c.length!==5){note('Room codes have 5 letters or numbers.');return}
+  leaveNet();const l=this.open(c,false),run=this.run,ses=this.ses,R=this.relays,wait=()=>this.run===run&&!ses.f;note('Looking for that game…');
+  setTimeout(()=>{if(wait()&&l.nope&&R.some(r=>r.up))this.fail('No game with that code. Check it with your coworker, and that their page is still open.')},6000);
+  setTimeout(()=>{if(wait())this.fail(R.some(r=>r.up)?'That game did not answer. Both refresh the page, then try a new code.':'This network is blocking the connection. Try a phone hotspot.')},22000);
+  this.direct(l,false,c)},
+ fail(t){leaveNet();$('pick').hidden=false;$('hosting').hidden=true;note(t)}
 };
 
 /* ============================================================ PAGE */
@@ -796,7 +831,7 @@ const DO={idle:'Waiting for orders',hold:'Holding position',move:'Moving',amove:
 function panel(force){if(mode!=='play'||!M)return;if(!force&&now()-panelT<110)return;panelT=now();const s=S(),P=s.P[me];
  $('cr').textContent=P.cr;$('cap').textContent=P.used+'/'+P.cap;$('cap').className=P.used>=P.cap?'full':'';const sec=Math.floor(s.tick/SEC);$('clock').textContent=Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0');
  $('bIdle').textContent='Idle '+s.U.filter(u=>u.p===me&&u.t==='dig'&&u.o.k==='idle').length;
- if(M.ses)$('ping').textContent=Math.round(M.rtt)+' ms';
+ if(M.ses)$('ping').textContent=Math.round(M.rtt)+' ms'+(M.ses.link.via||'');
  cards=makeCards();const ck=cards.map(c=>c.id).join()+me;
  if(ck!==cardKey){cardKey=ck;tipI=-1;$('card').innerHTML=cards.map((c,i)=>`<button data-i="${i}" title="${c.n}: ${c.d}"><kbd>${c.k.toUpperCase()}</kbd>${c.img?`<img alt="" src="${icon(c.img,me)}">`:GLY[c.g]}<span>${c.n}</span>${c.c?`<small>${c.c}</small>`:''}</button>`).join('')}
  [...$('card').children].forEach((b,i)=>{b.classList.toggle('off',!!cards[i].off);b.classList.toggle('on',!!cards[i].on)});
@@ -820,8 +855,8 @@ function enter(m,who,name){mode='play';document.body.classList.remove('menu');$(
 function launch(seed,ses){const m=new Match({seed,me:ses.host?0:1,ses,onStep:seeStep});enter(m,m.me,ses.pn||'Opponent');return m}
 function practice(d){lastAi=d;leaveNet();enter(new Match({seed:Math.floor(Math.random()*2147483647),me:0,ais:[null,d],onStep:seeStep}),0,['Easy','Normal','Hard'][d]+' computer')}
 let lastAi=1,net=null;
-function linkUp(s){net=s;note('Connected. Starting…')}
-function leaveNet(){if(net){net.close();net=null}Room.want=false;Room.to=null;if(!Room.ses)Room.say({want:false,to:null,g:null});if(!Code.ses)Code.drop()}
+function linkUp(s){net=s}
+function leaveNet(){if(net){net.close();net=null}else Code.drop();Code.ses=null;Room.want=false;Room.to=null;if(!Room.ses)Room.say({want:false,to:null,g:null});}
 function menu(){leaveNet();mode='menu';document.body.classList.add('menu');$('menu').hidden=false;$('pick').hidden=false;$('hosting').hidden=true;note('One of you creates a game, the other types in the code.');demo();paintRoom()}
 function demo(){const m=new Match({seed:Math.floor(Math.random()*2147483647),me:0,ais:[1,1],onStep:seeStep});m.demo=1;reset(m,0);cam.z=1.15;cam.fx=cam.fy=undefined;fit();cam.x=16;cam.y=42}
 function finish(r,why){if(ended)return;ended=true;const s=S();setAim(null);$('wait').hidden=true;snd(r==='win'?'win':'lose');
@@ -839,7 +874,7 @@ $('bFull').onclick=e=>{e.currentTarget.blur();if(document.fullscreenElement)docu
 document.querySelectorAll('[data-ai]').forEach(b=>b.onclick=()=>practice(+b.dataset.ai));
 $('name').value=store.get('name')||'';$('name').oninput=()=>{store.set('name',$('name').value);Room.say({n:myName()})};
 $('bHost').onclick=()=>Code.host();$('bJoin').onclick=()=>Code.join($('join').value);$('join').onkeydown=e=>{if(e.key==='Enter')Code.join($('join').value)};
-$('bCancel').onclick=()=>{Code.drop();$('pick').hidden=false;$('hosting').hidden=true;note('One of you creates a game, the other types in the code.')};
+$('bCancel').onclick=()=>{leaveNet();$('pick').hidden=false;$('hosting').hidden=true;note('One of you creates a game, the other types in the code.')};
 $('bCopy').onclick=()=>navigator.clipboard?.writeText(Code.code).then(()=>note('Code copied. Waiting for them to join.'),()=>note('Copy did not work. Read them the code instead.'));
 $('bReady').onclick=()=>Room.ready(!Room.want);
 function paintRoom(){if(!inClaude||mode!=='menu')return;const b=$('bReady'),n=$('roomNote'),ul=$('people');b.disabled=Room.state!=='on';b.style.opacity=b.disabled?.5:1;b.textContent=Room.want?'Ready. Press to cancel':'Ready to play';
@@ -853,11 +888,11 @@ function beat(){
  if(!M)return;
  if(M.demo){const t=now();while(M.sim.tick<1900&&now()-t<9)step(M.sim),seeStep(M.sim);M.last=M.sim.tick<1900?now():M.last;if(M.sim.over||M.sim.tick>9000)demo()}
  Room.pump();if(net)net.pump();M.pump();panel();
- if(net&&mode==='menu'&&!net.k&&net.quiet>12000){leaveNet();menu();note('Lost the connection before the match started. Try again.')}
+ if(net&&mode==='menu'&&!net.k&&net.quiet>12000&&(net.f||net!==Code.ses)){if(net===Code.ses&&net.host){net.f=0;net.sure=false;net.prdy=0;note('They dropped out. Waiting for them to join again.')}else{menu();note('Lost the connection before the match started. Try again.')}}
  if(net&&mode==='play'&&M.ses){
   if(ended){if((net.left||net.link.gone||net.quiet>8000)&&!$('bAgain').hidden&&!$('end').hidden){$('bAgain').hidden=true;$('endN').textContent=foe+' has left.'}return}
   if(M.bad)return finish('draw','sync');if(net.left)return finish('win','left');
-  const q=net.quiet;$('wait').hidden=q<2500;if(q>=2500){$('waitText').textContent='Waiting for '+foe+'… '+Math.floor(q/1000)+' s';$('bClaim').hidden=q<(net.link.gone?7000:15000)}}
+  const q=net.quiet;$('wait').hidden=q<2500;if(q>=2500){$('waitText').textContent='Waiting for '+foe+'… '+Math.floor(q/1000)+' s';$('bClaim').hidden=q<10000}}
 }
 try{const w=new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(0),16)'],{type:'text/javascript'})));w.onmessage=beat;w.onerror=()=>setInterval(beat,16)}catch{setInterval(beat,16)}
 addEventListener('pagehide',()=>{if(net)net.send(true)});
